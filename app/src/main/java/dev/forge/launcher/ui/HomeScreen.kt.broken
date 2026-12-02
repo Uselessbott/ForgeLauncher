@@ -1,0 +1,520 @@
+package dev.forge.launcher.ui
+
+import android.content.Context
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import kotlin.math.sqrt
+import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import dev.forge.launcher.platform.AndroidAppWidgets
+import dev.forge.launcher.core.AppEntry
+import dev.forge.launcher.core.ChecklistItem
+import dev.forge.launcher.core.Habit
+import dev.forge.launcher.core.HomeItem
+import dev.forge.launcher.core.Reminder
+import dev.forge.launcher.core.Settings
+import dev.forge.launcher.core.Snapshot
+
+private val RowHeight = 84.dp
+private val CellGap = 8.dp
+private val PagePadding = 12.dp
+
+object FreePositions {
+    private const val PREFS = "forge_free_positions"
+
+    private var state by mutableStateOf<Map<Long, Pair<Float, Float>>>(emptyMap())
+    private var loaded = false
+    private var appCtx: Context? = null
+
+    fun attach(ctx: Context) {
+        if (appCtx == null) {
+            appCtx = ctx.applicationContext
+            loadOnce()
+        }
+    }
+
+    private fun loadOnce() {
+        if (loaded) return
+        loaded = true
+        val ctx = appCtx ?: return
+        try {
+            val loadedMap = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).all
+                .mapNotNull { (k, v) ->
+                    val id = k.toLongOrNull() ?: return@mapNotNull null
+                    val parts = (v as? String)?.split(",") ?: return@mapNotNull null
+                    val x = parts.getOrNull(0)?.toFloatOrNull() ?: return@mapNotNull null
+                    val y = parts.getOrNull(1)?.toFloatOrNull() ?: return@mapNotNull null
+                    id to (x to y)
+                }
+                .toMap()
+            state = state + loadedMap
+        } catch (_: Exception) {
+        }
+    }
+
+    fun observe(): Map<Long, Pair<Float, Float>> {
+        loadOnce()
+        return state
+    }
+
+    fun put(ctx: Context, id: Long, x: Float, y: Float) {
+        attach(ctx)
+        state = state + (id to (x to y))
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(id.toString(), "$x,$y")
+            .apply()
+    }
+
+    fun remove(ctx: Context, id: Long) {
+        attach(ctx)
+        state = state - id
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(id.toString())
+            .apply()
+    }
+}
+
+class WorkspaceActions(
+    val onLaunch: (String) -> Unit,
+    val onToggleTask: (Long) -> Unit,
+    val onAddTask: (String) -> Unit,
+    val onRenameTask: (ChecklistItem) -> Unit,
+    val onDeleteTask: (Long) -> Unit,
+    val onClearTasks: () -> Unit,
+    val onToggleHabit: (Long) -> Unit,
+    val onAddHabit: (String) -> Unit,
+    val onRenameHabit: (Habit) -> Unit,
+    val onDeleteHabit: (Long) -> Unit,
+    val onToggleReminder: (Long, Boolean) -> Unit,
+    val onEditReminder: (Reminder) -> Unit,
+    val onAddReminder: () -> Unit,
+)
+
+@Composable
+fun WorkspaceGrid(
+    pageId: Long,
+    items: List<HomeItem>,
+    snapshot: Snapshot,
+    editing: Boolean,
+    actions: WorkspaceActions,
+    onItemMenu: (HomeItem) -> Unit,
+    onRemoveItem: (HomeItem) -> Unit,
+    onLongPressEmpty: () -> Unit,
+    onSwipeUp: () -> Unit,
+    onDrop: (DragPayload, String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val controller = LocalDragController.current
+    val density = LocalDensity.current
+    val context = LocalContext.current
+    val columns = snapshot.settings.workspaceColumns
+    val scrollState = rememberScrollState()
+    var lastSeenItemId by remember(pageId) {
+        mutableStateOf(items.maxOfOrNull { it.id } ?: 0L)
+    }
+
+    LaunchedEffect(context) {
+        FreePositions.attach(context)
+    }
+
+    val freePositions = FreePositions.observe()
+
+    LaunchedEffect(pageId, items) {
+        val latest = items.maxByOrNull { it.id }
+        if (latest != null && latest.id > lastSeenItemId) {
+            lastSeenItemId = latest.id
+            val target = with(density) {
+                (latest.cellY.toFloat() * (RowHeight + CellGap).toPx()).roundToInt()
+            }
+            scrollState.animateScrollTo(target)
+        } else {
+            lastSeenItemId = maxOf(lastSeenItemId, items.maxOfOrNull { it.id } ?: 0L)
+        }
+    }
+
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val cellWidth = (maxWidth - PagePadding * 2 - CellGap * (columns - 1)) / columns
+        val minRows = ((maxHeight - PagePadding * 2) / RowHeight).toInt().coerceAtLeast(4)
+        val contentRows = maxOf(items.maxOfOrNull { it.cellY + it.spanY } ?: 0, minRows)
+        val contentHeight = RowHeight * contentRows + CellGap * (contentRows - 1)
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(scrollState)
+                .pointerInput(pageId, editing) {
+                    detectTapGestures(onLongPress = { onLongPressEmpty() })
+                }
+                .pointerInput(pageId, editing) {
+                    var dragDistance = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { dragDistance = 0f },
+                        onDragEnd = { dragDistance = 0f },
+                        onDragCancel = { dragDistance = 0f },
+                    ) { change, amount ->
+                        dragDistance += amount
+                        if (!editing && dragDistance < -72f) {
+                            change.consume()
+                            onSwipeUp()
+                            dragDistance = 0f
+                        }
+                    }
+                }
+                .pointerInput(pageId, editing) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        var zoom = 1f
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.size >= 2) {
+                                val p0 = event.changes[0].position
+                                val p1 = event.changes[1].position
+                                val prev0 = event.changes[0].previousPosition
+                                val prev1 = event.changes[1].previousPosition
+                                val prevDist = sqrt(
+                                    (prev0.x - prev1.x) * (prev0.x - prev1.x) +
+                                        (prev0.y - prev1.y) * (prev0.y - prev1.y)
+                                )
+                                val currentDist = sqrt(
+                                    (p0.x - p1.x) * (p0.x - p1.x) +
+                                        (p0.y - p1.y) * (p0.y - p1.y)
+                                )
+                                if (prevDist > 10f) {
+                                    zoom *= currentDist / prevDist
+                                    if (zoom < 0.84f) {
+                                        event.changes.forEach { it.consume() }
+                                        onLongPressEmpty()
+                                        break
+                                    }
+                                }
+                            }
+                            if (event.changes.all { !it.pressed }) break
+                        }
+                    }
+                },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(contentHeight + PagePadding * 2)
+                    .onGloballyPositioned { coords ->
+                        val bounds = coords.boundsInWindow()
+                        val pad = with(density) { PagePadding.toPx() }
+                        controller.registerGrid(
+                            "page:$pageId",
+                            Rect(
+                                bounds.left + pad,
+                                bounds.top + pad,
+                                bounds.right - pad,
+                                bounds.bottom - pad,
+                            ),
+                            with(density) { cellWidth.toPx() },
+                            with(density) { RowHeight.toPx() },
+                        )
+                    },
+            ) {
+                items.forEach { item ->
+                    val defaultX = PagePadding + cellWidth * item.cellX + CellGap * item.cellX
+                    val defaultY = PagePadding + RowHeight * item.cellY + CellGap * item.cellY
+                    val w = cellWidth * item.spanX + CellGap * (item.spanX - 1)
+                    val h = RowHeight * item.spanY + CellGap * (item.spanY - 1)
+                    val free = freePositions[item.id]
+                    val drawX = free?.first?.let { with(density) { it.toDp() } } ?: defaultX
+                    val drawY = free?.second?.let { with(density) { it.toDp() } } ?: defaultY
+
+                    WorkspaceItem(
+                        item = item,
+                        snapshot = snapshot,
+                        editing = editing,
+                        actions = actions,
+                        cellWidth = cellWidth,
+                        itemPxSize = with(density) { w.toPx() to h.toPx() },
+                        onMenu = { onItemMenu(item) },
+                        onRemove = { onRemoveItem(item) },
+                        onDrop = onDrop,
+                        modifier = Modifier
+                            .offset(drawX, drawY)
+                            .size(w, h),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun payloadOf(item: HomeItem, snapshot: Snapshot): DragPayload.Item {
+    val entry = item.packageName?.let { snapshot.appFor(it) }
+    return DragPayload.Item(
+        id = item.id,
+        packageName = item.packageName,
+        label = entry?.label ?: item.widget ?: "Item",
+        category = entry?.category ?: "app",
+        widget = item.widget,
+        spanX = item.spanX,
+        spanY = item.spanY,
+    )
+}
+
+@Composable
+private fun WorkspaceItem(
+    item: HomeItem,
+    snapshot: Snapshot,
+    editing: Boolean,
+    actions: WorkspaceActions,
+    cellWidth: Dp,
+    itemPxSize: Pair<Float, Float>,
+    onMenu: () -> Unit,
+    onRemove: () -> Unit,
+    onDrop: (DragPayload, String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val controller = LocalDragController.current
+    val palette = LocalForgePalette.current
+    val settings = snapshot.settings
+
+    val isAndroidWidget = item.packageName?.startsWith("appwidget:") == true
+    val gesture = if (editing && isAndroidWidget) {
+        modifier
+    } else {
+        modifier.tapDragGestures(
+            controller = controller,
+            ghostSize = { itemPxSize },
+            payload = { payloadOf(item, snapshot) },
+            onDrop = onDrop,
+            onTap = {
+                if (editing) onMenu()
+                else if (!item.isWidget) item.packageName?.let(actions.onLaunch)
+            },
+            onLongPress = onMenu,
+        )
+    }
+    Box(modifier = gesture) {
+        if (item.isWidget) {
+            WidgetHost(item, snapshot, settings, actions, modifier = Modifier.fillMaxSize())
+        } else {
+            val entry = item.packageName?.let { snapshot.appFor(it) }
+            ShortcutView(
+                entry = entry,
+                iconStyle = settings.iconStyle,
+                iconSize = settings.iconSize.dp,
+                maxSize = cellWidth,
+                showLabel = settings.showLabels,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        if (editing) {
+            if (item.isWidget) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.surfaceHigh.copy(alpha = 0.96f))
+                        .tapDragGestures(
+                            controller = controller,
+                            immediateDrag = true,
+                            ghostSize = { itemPxSize },
+                            payload = { payloadOf(item, snapshot) },
+                            onDrop = onDrop,
+                            onTap = onMenu,
+                            onLongPress = onMenu,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "Move",
+                        color = palette.text,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+            if (item.isWidget) {
+                Text(
+                    "Resize",
+                    color = palette.text,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.surfaceHigh.copy(alpha = 0.96f))
+                        .clickable(onClick = onMenu)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(2.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(palette.danger)
+                    .clickable(onClick = onRemove),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "Remove",
+                    tint = palette.bg,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WidgetHost(
+    item: HomeItem,
+    snapshot: Snapshot,
+    settings: Settings,
+    actions: WorkspaceActions,
+    modifier: Modifier = Modifier,
+) {
+    if (item.packageName?.startsWith("appwidget:") == true) {
+        val appWidgetId = item.packageName.removePrefix("appwidget:").toIntOrNull()
+        if (appWidgetId == null) Box(modifier) else AndroidView(
+            factory = { context ->
+                AndroidAppWidgets.createView(context, appWidgetId) ?: android.view.View(context)
+            },
+            modifier = modifier,
+        )
+    } else when (item.widget) {
+        null -> Box(modifier)
+        "clock" -> ClockWidget(
+            config = snapshot.clock,
+            modifier = modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        )
+        "checklist" -> ChecklistCard(
+            state = snapshot.checklist,
+            alpha = settings.cardOpacity,
+            onToggle = actions.onToggleTask,
+            onAdd = actions.onAddTask,
+            onRename = actions.onRenameTask,
+            onDelete = actions.onDeleteTask,
+            onClearCompleted = actions.onClearTasks,
+            modifier = modifier,
+            fill = true,
+        )
+        "habits" -> HabitsCard(
+            habits = snapshot.activeHabits,
+            alpha = settings.cardOpacity,
+            onToggle = actions.onToggleHabit,
+            onAdd = actions.onAddHabit,
+            onRename = actions.onRenameHabit,
+            onDelete = actions.onDeleteHabit,
+            modifier = modifier,
+            fill = true,
+        )
+        "reminders" -> RemindersCard(
+            reminders = snapshot.reminders,
+            alpha = settings.cardOpacity,
+            onToggle = actions.onToggleReminder,
+            onEdit = actions.onEditReminder,
+            onAdd = actions.onAddReminder,
+            modifier = modifier,
+            fill = true,
+        )
+        else -> Box(modifier, contentAlignment = Alignment.Center) {
+            Text(
+                item.widget ?: "Widget",
+                color = LocalForgePalette.current.textMuted,
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
+    }
+}
+
+@Composable
+fun ShortcutView(
+    entry: AppEntry?,
+    iconStyle: String,
+    iconSize: Dp,
+    maxSize: Dp,
+    showLabel: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalForgePalette.current
+    val box = (iconSize + 16.dp).coerceAtMost(maxSize)
+    val glyph = (box - 16.dp).coerceAtLeast(20.dp)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(box)
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.surface.copy(alpha = 0.5f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (entry != null) {
+                PackageIcon(
+                    packageName = entry.packageName,
+                    category = entry.category,
+                    style = iconStyle,
+                    tint = palette.iconStroke,
+                    size = glyph,
+                )
+            } else {
+                CategoryGlyph(category = "app", tint = palette.iconStroke, size = glyph)
+            }
+        }
+        if (showLabel && entry != null) {
+            Text(
+                text = entry.label,
+                color = palette.textMuted,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 4.dp, start = 2.dp, end = 2.dp),
+            )
+        }
+    }
+}

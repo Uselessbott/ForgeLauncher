@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rounded frame -->
+    <path
+        android:pathData="M44,30 h20 a14,14 0 0 1 14,14 v20 a14,14 0 0 1 -14,14 h-20 a14,14 0 0 1 -14,-14 v-20 a14,14 0 0 1 14,-14 z"
+        android:strokeColor="#B0B0B0"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Check mark -->
+    <path
+        android:pathData="M44,55 l7,7 l14,-16"
+        android:strokeColor="#B0B0B0"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

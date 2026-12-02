@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Forge</string>
+    <string name="tracking_channel">Usage tracking</string>
+    <string name="reminders_channel">Reminders</string>
+    <string name="limits_channel">Time limits</string>
+    <string name="usage_reminders_channel">Usage reminders</string>
+</resources>

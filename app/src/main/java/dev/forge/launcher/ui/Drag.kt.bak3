@@ -1,0 +1,312 @@
+﻿package dev.forge.launcher.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
+
+/** What is being dragged across the launcher. */
+sealed interface DragPayload {
+    val category: String
+    val label: String
+
+    /** An application pulled out of the drawer. */
+    data class App(
+        val packageName: String,
+        override val label: String,
+        override val category: String,
+    ) : DragPayload
+
+    /** A shortcut or widget already placed on a page. */
+    data class Item(
+        val id: Long,
+        val packageName: String?,
+        override val label: String,
+        override val category: String,
+        val widget: String?,
+    ) : DragPayload
+
+    /** An application already in the dock. */
+    data class DockEntry(
+        val packageName: String,
+        override val label: String,
+        override val category: String,
+    ) : DragPayload
+}
+
+/**
+ * Hoisted drag state for the whole home screen.
+ *
+ * Drop targets register their window bounds; the overlay draws the dragged icon
+ * at [position]; on drop the smallest hit-tested target decides what happens.
+ * Keeping this in one object avoids every cell needing to know about every
+ * other one, and lets a drag started in the drawer continue over the home.
+ */
+class DragController {
+
+    /** Geometry of a scrollable cell grid, so a drop point maps back to a cell. */
+    data class GridSpec(val rect: Rect, val cellWidth: Float, val rowHeight: Float)
+
+    var payload by mutableStateOf<DragPayload?>(null)
+        private set
+
+    var position by mutableStateOf(Offset.Zero)
+        private set
+
+    private val targets = mutableStateMapOf<String, Rect>()
+    private val grids = mutableStateMapOf<String, GridSpec>()
+
+    val active: Boolean get() = payload != null
+
+    fun register(key: String, rect: Rect) {
+        targets[key] = rect
+    }
+
+    fun unregister(key: String) {
+        targets.remove(key)
+        grids.remove(key)
+    }
+
+    /** Registers a cell grid: both a drop target and the metrics to map a point to a cell. */
+    fun registerGrid(key: String, rect: Rect, cellWidth: Float, rowHeight: Float) {
+        targets[key] = rect
+        grids[key] = GridSpec(rect, cellWidth, rowHeight)
+    }
+
+    /**
+     * The target under [point], preferring the smallest one so a compact dock
+     * slot wins over the page surface that sits behind it.
+     */
+    fun targetAt(point: Offset): String? = targets.entries
+        .filter { it.value.contains(point) }
+        .minByOrNull { it.value.width * it.value.height }
+        ?.key
+
+    /** Maps a window point to a cell coordinate inside a registered grid. */
+    fun cellAt(key: String, point: Offset): Pair<Int, Int>? {
+        val spec = grids[key] ?: return null
+        val x = ((point.x - spec.rect.left) / spec.cellWidth).toInt().coerceAtLeast(0)
+        val y = ((point.y - spec.rect.top) / spec.rowHeight).toInt().coerceAtLeast(0)
+        return x to y
+    }
+
+    fun start(what: DragPayload, at: Offset) {
+        payload = what
+        position = at
+    }
+
+    fun moveTo(point: Offset) {
+        position = point
+    }
+
+    /** Ends the drag, returning the payload and the target key it landed on. */
+    fun drop(): Pair<DragPayload, String?>? {
+        val current = payload ?: return null
+        val key = targetAt(position)
+        payload = null
+        return current to key
+    }
+
+    fun cancel() {
+        payload = null
+    }
+}
+
+val LocalDragController = staticCompositionLocalOf<DragController> {
+    error("DragController was not provided")
+}
+
+@Composable
+fun rememberDragController(): DragController = remember { DragController() }
+
+/** Registers this composable as a drop target under [key]. */
+fun Modifier.dropTarget(controller: DragController, key: String): Modifier =
+    onGloballyPositioned { controller.register(key, it.boundsInWindow()) }
+
+/**
+ * One gesture for a draggable cell: tap, long-press and drag.
+ *
+ * A quick release is a tap; a long press that does not move opens the item's
+ * menu; a long press that then moves publishes a drag payload and follows the
+ * finger. Window coordinates are reconstructed by accumulating pointer deltas,
+ * so a drag survives its source being animated away (as the drawer is when a
+ * drag begins).
+ */
+@Composable
+fun Modifier.tapDragGestures(
+    controller: DragController,
+    enabled: Boolean = true,
+    immediateDrag: Boolean = false,
+    payload: () -> DragPayload,
+    onDrop: (DragPayload, String?) -> Unit,
+    onTap: () -> Unit = {},
+    onLongPress: () -> Unit = {},
+): Modifier {
+    if (!enabled) return this
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    var cursor by remember { mutableStateOf(Offset.Zero) }
+    return this
+        .onGloballyPositioned { origin = it.positionInWindow() }
+        .pointerInput(controller, enabled) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = true)
+                cursor = origin + down.position
+                var moved = 0f
+
+                if (immediateDrag) {
+                    var started = false
+                    drag(down.id) { change ->
+                        val amount = change.positionChange()
+                        cursor += amount
+                        moved += amount.getDistance()
+                        if (!started && moved > 12f) {
+                            started = true
+                            controller.start(payload(), cursor)
+                        }
+                        if (started) controller.moveTo(cursor)
+                        change.consume()
+                    }
+                    if (started) {
+                        controller.drop()?.let { (what, key) -> onDrop(what, key) }
+                    } else if (moved < viewConfiguration.touchSlop) {
+                        onTap()
+                    }
+                    return@awaitEachGesture
+                }
+
+                // Watch for movement *before* the long-press timeout. If the
+                // finger leaves the touch slop first, this is a scroll, not a
+                // tap — bail out without firing onTap.
+                var scrolling = false
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        moved += change.positionChange().getDistance()
+                        if (!change.pressed) break
+                        if (moved > viewConfiguration.touchSlop) {
+                            scrolling = true
+                            break
+                        }
+                    }
+                }
+                if (scrolling) return@awaitEachGesture
+
+                val longPress = awaitLongPressOrCancellation(down.id)
+                if (longPress == null) {
+                    if (moved < viewConfiguration.touchSlop) onTap()
+                    return@awaitEachGesture
+                }
+
+                var started = true
+                moved = 0f
+                cursor = origin + longPress.position
+                controller.start(payload(), cursor)
+                drag(longPress.id) { change ->
+                    val amount = change.positionChange()
+                    cursor += amount
+                    moved += amount.getDistance()
+                    controller.moveTo(cursor)
+                    change.consume()
+                }
+                if (moved < 12f) {
+                    controller.cancel()
+                    onLongPress()
+                } else {
+                    controller.drop()?.let { (what, key) -> onDrop(what, key) }
+                }
+            }
+        }
+}
+
+/**
+ * The floating icon that follows the finger while a drag is in progress.
+ *
+ * It is drawn in window coordinates, so it must sit outside any padding that
+ * insets the launcher content. It never intercepts touches: a plain Box with no
+ * pointer input lets everything underneath keep receiving events.
+ */
+@Composable
+fun DragOverlay(controller: DragController) {
+    val payload = controller.payload ?: return
+    val palette = LocalForgePalette.current
+    val density = LocalDensity.current
+    val box = 56.dp
+    val glyph = 36.dp
+    val half = with(density) { box.toPx() / 2f }
+    Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .offset {
+                    IntOffset(
+                        (controller.position.x - half).roundToInt(),
+                        (controller.position.y - half).roundToInt(),
+                    )
+                }
+                .size(box)
+                .clip(RoundedCornerShape(18.dp))
+                .background(palette.surfaceHigh.copy(alpha = 0.92f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            when (payload) {
+                is DragPayload.App -> PackageIcon(
+                    packageName = payload.packageName,
+                    category = payload.category,
+                    style = "linear",
+                    tint = palette.iconStroke,
+                    size = glyph,
+                )
+                is DragPayload.DockEntry -> PackageIcon(
+                    packageName = payload.packageName,
+                    category = payload.category,
+                    style = "linear",
+                    tint = palette.iconStroke,
+                    size = glyph,
+                )
+                is DragPayload.Item -> if (payload.packageName != null) {
+                    PackageIcon(
+                        packageName = payload.packageName,
+                        category = payload.category,
+                        style = "linear",
+                        tint = palette.iconStroke,
+                        size = glyph,
+                    )
+                } else {
+                    Text(
+                        text = payload.widget?.replaceFirstChar { it.uppercase() } ?: "Widget",
+                        color = palette.text,
+                        style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+    }
+}

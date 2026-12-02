@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="forge_background">#FF000000</color>
+    <color name="forge_icon_background">#FF101010</color>
+    <color name="forge_icon_foreground">#FFB0B0B0</color>
+</resources>

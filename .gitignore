@@ -1,0 +1,53 @@
+﻿# Gradle
+.gradle/
+.gradle-home/
+build/
+**/build/
+
+# Android generated files
+local.properties
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.dex
+*.class
+
+# IDE
+.idea/
+*.iml
+
+# Kotlin
+.kotlin/
+
+# Local tools and caches
+.android/
+.dsh/
+
+# Logs
+*.log
+*.err
+
+# Temporary screenshots
+.codex-*.png
+.verify-*.png
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# --- added by storage cleanup ---
+rust/target/
+.android/
+local.properties
+.kotlin/
+.idea/
+*.iml
+node_modules/
+Thumbs.db
+.DS_Store
