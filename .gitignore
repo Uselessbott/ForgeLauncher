@@ -51,3 +51,5 @@ local.properties
 node_modules/
 Thumbs.db
 .DS_Store
+# build artifacts and caches
+target/
